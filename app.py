@@ -8,17 +8,6 @@ from flask_socketio import SocketIO, emit, join_room, leave_room
 app = Flask(__name__)
 socketio = SocketIO(app, cors_allowed_origins="*", async_mode="eventlet")
 
-# rooms[code] = {
-#   'code': str (6桁数字),
-#   'name': str,
-#   'is_random': bool,
-#   'host_sid': str or None,
-#   'status': 'lobby' | 'starting' | 'playing',
-#   'created_at': float,
-#   'players': { sid: { 'sid': str, 'name': str, 'skin': dict, 'x': float, 'y': float, 'z': float, 'facing': float } },
-#   'settings': { 'oni_count': int, 'oni_sid': str }, # 'random' or sid
-#   'bot_host_sid': str or None
-# }
 rooms = {}
 sid_to_room = {}
 
@@ -66,15 +55,11 @@ def remove_player_from_room(sid, notify=True):
     room['players'].pop(sid, None)
 
     if len(room['players']) == 0:
-        # 人がいないサーバーは自動的に削除
         del rooms[code]
         return
 
-    # ホストが抜けた場合の引き継ぎ
     if not room['is_random'] and room['host_sid'] == sid:
         room['host_sid'] = next(iter(room['players'].keys()))
-        if room['settings']['oni_sid'] == sid:
-            room['settings']['oni_sid'] = 'random'
 
     if notify:
         broadcast_room_state(code)
@@ -88,10 +73,14 @@ def start_room_match(code):
         del rooms[code]
         return
 
+    # 全員がロビーに戻っているか確認
+    for p in room['players'].values():
+        if p.get('in_game', False):
+            return
+
     room['status'] = 'starting'
     assign_bot_host(room)
 
-    # 12人分のスロットを構築（実プレイヤー + 残りはボット）
     total_slots = 12
     player_list = [room['players'][s] for s in pids]
     random.shuffle(player_list)
@@ -122,25 +111,27 @@ def start_room_match(code):
         })
         bot_idx += 1
 
-    # 鬼の決定
-    oni_count = min(max(1, int(room['settings'].get('oni_count', 1))), 11)
+    oni_count = min(max(1, int(room['settings'].get('oni_count', 1))), len(slots) - 1)
     oni_sid = room['settings'].get('oni_sid', 'random')
     tag_slot_ids = set()
 
+    skip_roulette = False
     if not room['is_random'] and oni_sid != 'random':
         for sl in slots:
             if sl['sid'] == oni_sid:
                 tag_slot_ids.add(sl['slot_id'])
+                skip_roulette = True
                 break
 
-    candidates = [sl['slot_id'] for sl in slots if sl['slot_id'] not in tag_slot_ids]
-    random.shuffle(candidates)
-    while len(tag_slot_ids) < oni_count and candidates:
-        tag_slot_ids.add(candidates.pop())
+    if not skip_roulette:
+        candidates = [sl['slot_id'] for sl in slots if sl['slot_id'] not in tag_slot_ids]
+        random.shuffle(candidates)
+        while len(tag_slot_ids) < oni_count and candidates:
+            tag_slot_ids.add(candidates.pop())
 
     theme = random.choice(['city', 'school', 'park'])
+    seed = random.randint(1, 100000)
 
-    # スポーン位置をサーバーで確定
     spots = []
     for _ in range(total_slots):
         best = (random.uniform(-35, 35), random.uniform(-35, 35))
@@ -157,15 +148,19 @@ def start_room_match(code):
         sl['z'] = spots[idx][1]
         sl['facing'] = random.uniform(0, 6.283)
 
+    for p in room['players'].values():
+        p['in_game'] = True
+
     socketio.emit('match_begin', {
         'code': code,
         'theme': theme,
+        'seed': seed,
+        'skip_roulette': skip_roulette,
         'bot_host_sid': room['bot_host_sid'],
         'slots': slots
     }, room=code)
 
 def random_room_watcher(code):
-    # サーバー作成から15秒後に試合開始
     for _ in range(15):
         socketio.sleep(1)
         room = rooms.get(code)
@@ -209,7 +204,8 @@ def on_create_room(data):
                 'x': random.uniform(-6, 6),
                 'y': 0.0,
                 'z': random.uniform(-6, 6),
-                'facing': 0.0
+                'facing': 0.0,
+                'in_game': False
             }
         },
         'settings': {'oni_count': 1, 'oni_sid': 'random'},
@@ -228,7 +224,7 @@ def on_join_custom_room(data):
 
     room = rooms.get(code)
     if not room or room['is_random'] or room['name'] != rname:
-        emit('join_error', {'message': 'サーバーが見つかりません（サーバー名またはアドレスを確認してください）'})
+        emit('join_error', {'message': 'サーバーが見つかりません'})
         return
     if room['status'] != 'lobby':
         emit('join_error', {'message': 'このサーバーはすでに試合中です'})
@@ -245,7 +241,8 @@ def on_join_custom_room(data):
         'x': random.uniform(-6, 6),
         'y': 0.0,
         'z': random.uniform(-6, 6),
-        'facing': 0.0
+        'facing': 0.0,
+        'in_game': False
     }
     sid_to_room[sid] = code
     join_room(code, sid=sid)
@@ -257,7 +254,6 @@ def on_join_random_room(data):
     sid = request.sid
     remove_player_from_room(sid, notify=True)
 
-    # 既存のランダム対戦サーバー（待機中かつ12人未満）を優先検索
     target_room = None
     for r in rooms.values():
         if r['is_random'] and r['status'] == 'lobby' and len(r['players']) < 12:
@@ -289,7 +285,8 @@ def on_join_random_room(data):
         'x': random.uniform(-6, 6),
         'y': 0.0,
         'z': random.uniform(-6, 6),
-        'facing': 0.0
+        'facing': 0.0,
+        'in_game': False
     }
     sid_to_room[sid] = code
     join_room(code, sid=sid)
@@ -302,6 +299,24 @@ def on_join_random_room(data):
 @socketio.on('leave_current_room')
 def on_leave_current_room():
     remove_player_from_room(request.sid, notify=True)
+
+@socketio.on('return_to_lobby')
+def on_return_to_lobby():
+    sid = request.sid
+    code = sid_to_room.get(sid)
+    room = rooms.get(code)
+    if not room:
+        return
+    if sid in room['players']:
+        room['players'][sid]['in_game'] = False
+    
+    # 全員が戻ってきたかチェック
+    all_returned = all(not p.get('in_game', False) for p in room['players'].values())
+    if all_returned:
+        room['status'] = 'lobby'
+    
+    emit('joined_room', get_room_public_state(room), room=sid)
+    broadcast_room_state(code)
 
 @socketio.on('close_room_by_host')
 def on_close_room_by_host():
@@ -333,8 +348,12 @@ def on_host_start_match():
     sid = request.sid
     code = sid_to_room.get(sid)
     room = rooms.get(code)
-    if not room or room['is_random'] or room['host_sid'] != sid or room['status'] != 'lobby':
+    if not room or room['is_random'] or room['host_sid'] != sid:
         return
+    # まだプレイヤーが生存中・観戦中で全員がロビーに戻っていない場合は開始できない
+    for p in room['players'].values():
+        if p.get('in_game', False):
+            return
     start_room_match(code)
 
 @socketio.on('lobby_move')
@@ -381,6 +400,14 @@ def on_bots_sync(data):
     if not room or room.get('bot_host_sid') != sid:
         return
     emit('bots_sync', data, room=code, include_self=False)
+
+@socketio.on('decoy_sync')
+def on_decoy_sync(data):
+    sid = request.sid
+    code = sid_to_room.get(sid)
+    if not code:
+        return
+    emit('decoy_sync', data, room=code, include_self=False)
 
 @socketio.on('game_event')
 def on_game_event(data):
