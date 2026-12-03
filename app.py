@@ -16,10 +16,8 @@ socketio = SocketIO(app, cors_allowed_origins="*", async_mode="eventlet")
 #   'status': 'lobby' | 'starting' | 'playing',
 #   'created_at': float,
 #   'players': { sid: { 'sid': str, 'name': str, 'skin': dict, 'x': float, 'y': float, 'z': float, 'facing': float } },
-#   'settings': { 'oni_count': int, 'run_count': int, 'oni_sids': list }, # oni_sids: 鬼として手動指定されたsidのリスト
-#   'bot_host_sid': str or None,
-#   'world_seed': int,
-#   'theme': str
+#   'settings': { 'oni_count': int, 'oni_sid': str }, # 'random' or sid
+#   'bot_host_sid': str or None
 # }
 rooms = {}
 sid_to_room = {}
@@ -68,11 +66,15 @@ def remove_player_from_room(sid, notify=True):
     room['players'].pop(sid, None)
 
     if len(room['players']) == 0:
+        # 人がいないサーバーは自動的に削除
         del rooms[code]
         return
 
+    # ホストが抜けた場合の引き継ぎ
     if not room['is_random'] and room['host_sid'] == sid:
         room['host_sid'] = next(iter(room['players'].keys()))
+        if room['settings']['oni_sid'] == sid:
+            room['settings']['oni_sid'] = 'random'
 
     if notify:
         broadcast_room_state(code)
@@ -89,11 +91,8 @@ def start_room_match(code):
     room['status'] = 'starting'
     assign_bot_host(room)
 
-    # ホスト設定の鬼・逃げ人数を取得（合計スロット数を算出）
-    oni_target = int(room['settings'].get('oni_count', 1))
-    run_target = int(room['settings'].get('run_count', 11))
-    total_slots = max(2, oni_target + run_target)
-
+    # 12人分のスロットを構築（実プレイヤー + 残りはボット）
+    total_slots = 12
     player_list = [room['players'][s] for s in pids]
     random.shuffle(player_list)
 
@@ -123,29 +122,27 @@ def start_room_match(code):
         })
         bot_idx += 1
 
-    # 鬼の決定（完全ランダム、または指定がある場合）
+    # 鬼の決定
+    oni_count = min(max(1, int(room['settings'].get('oni_count', 1))), 11)
+    oni_sid = room['settings'].get('oni_sid', 'random')
     tag_slot_ids = set()
-    oni_sids = room['settings'].get('oni_sids', [])
 
-    if not room['is_random'] and oni_sids:
+    if not room['is_random'] and oni_sid != 'random':
         for sl in slots:
-            if sl['sid'] in oni_sids:
+            if sl['sid'] == oni_sid:
                 tag_slot_ids.add(sl['slot_id'])
+                break
 
     candidates = [sl['slot_id'] for sl in slots if sl['slot_id'] not in tag_slot_ids]
     random.shuffle(candidates)
-    while len(tag_slot_ids) < oni_target and candidates:
+    while len(tag_slot_ids) < oni_count and candidates:
         tag_slot_ids.add(candidates.pop())
-    # 候補が枯渇した場合は余剰スロットから強制割り当て
-    while len(tag_slot_ids) < oni_target and len(slots) > len(tag_slot_ids):
-        all_ids = [sl['slot_id'] for sl in slots if sl['slot_id'] not in tag_slot_ids]
-        if all_ids:
-            tag_slot_ids.add(all_ids[0])
 
-    theme = room['theme']
+    theme = random.choice(['city', 'school', 'park'])
 
+    # スポーン位置をサーバーで確定
     spots = []
-    for _ in range(len(slots)):
+    for _ in range(total_slots):
         best = (random.uniform(-35, 35), random.uniform(-35, 35))
         for _ in range(40):
             cx, cz = random.uniform(-40, 40), random.uniform(-40, 40)
@@ -164,12 +161,11 @@ def start_room_match(code):
         'code': code,
         'theme': theme,
         'bot_host_sid': room['bot_host_sid'],
-        'world_seed': room['world_seed'],
-        'skip_roulette': (not room['is_random'] and len(oni_sids) > 0),
         'slots': slots
     }, room=code)
 
 def random_room_watcher(code):
+    # サーバー作成から15秒後に試合開始
     for _ in range(15):
         socketio.sleep(1)
         room = rooms.get(code)
@@ -216,10 +212,8 @@ def on_create_room(data):
                 'facing': 0.0
             }
         },
-        'settings': {'oni_count': 1, 'run_count': 11, 'oni_sids': []},
-        'bot_host_sid': sid,
-        'world_seed': random.randint(1, 999999),
-        'theme': random.choice(['city', 'school', 'park'])
+        'settings': {'oni_count': 1, 'oni_sid': 'random'},
+        'bot_host_sid': sid
     }
     sid_to_room[sid] = code
     join_room(code, sid=sid)
@@ -263,6 +257,7 @@ def on_join_random_room(data):
     sid = request.sid
     remove_player_from_room(sid, notify=True)
 
+    # 既存のランダム対戦サーバー（待機中かつ12人未満）を優先検索
     target_room = None
     for r in rooms.values():
         if r['is_random'] and r['status'] == 'lobby' and len(r['players']) < 12:
@@ -280,10 +275,8 @@ def on_join_random_room(data):
             'status': 'lobby',
             'created_at': time.time(),
             'players': {},
-            'settings': {'oni_count': 1, 'run_count': 11, 'oni_sids': []},
-            'bot_host_sid': sid,
-            'world_seed': random.randint(1, 999999),
-            'theme': random.choice(['city', 'school', 'park'])
+            'settings': {'oni_count': 1, 'oni_sid': 'random'},
+            'bot_host_sid': sid
         }
         rooms[code] = target_room
         is_new = True
@@ -330,9 +323,9 @@ def on_update_room_settings(data):
     room = rooms.get(code)
     if not room or room['is_random'] or room['host_sid'] != sid or room['status'] != 'lobby':
         return
-    room['settings']['oni_count'] = max(1, int(data.get('oni_count', 1)))
-    room['settings']['run_count'] = max(1, int(data.get('run_count', 11)))
-    room['settings']['oni_sids'] = data.get('oni_sids', [])
+    oni_count = int(data.get('oni_count', 1))
+    room['settings']['oni_count'] = max(1, min(11, oni_count))
+    room['settings']['oni_sid'] = data.get('oni_sid', 'random')
     broadcast_room_state(code)
 
 @socketio.on('host_start_match')
